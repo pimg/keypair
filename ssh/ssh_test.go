@@ -2,6 +2,7 @@ package sshkey_test
 
 import (
 	"crypto"
+	"crypto/rand"
 	"keypair/keypair"
 	"testing"
 
@@ -73,7 +74,58 @@ func TestEncodeToOpenSSHWithoutComment(t *testing.T) {
 
 func TestDefaultFilename(t *testing.T) {
 	t.Parallel()
-	assert.Equal(t, "id_ed25519", sshkey.DefaultFilename(keypair.ED25519))
-	assert.Equal(t, "id_ecdsa", sshkey.DefaultFilename(keypair.P256))
-	assert.Equal(t, "id_ecdsa", sshkey.DefaultFilename(keypair.P521))
+	assert.Equal(t, "id_ed25519", sshkey.DefaultFilename(keypair.ED25519.String()))
+	assert.Equal(t, "id_ecdsa", sshkey.DefaultFilename(keypair.P256.String()))
+	assert.Equal(t, "id_ecdsa", sshkey.DefaultFilename(keypair.P521.String()))
+	assert.Equal(t, "id_mldsa44", sshkey.DefaultFilename(keypair.MLDSA44.String()))
+	assert.Equal(t, "id_mldsa65", sshkey.DefaultFilename(keypair.MLDSA65.String()))
+	assert.Equal(t, "id_mldsa87", sshkey.DefaultFilename(keypair.MLDSA87.String()))
+}
+
+func TestEncodeToOpenSSHMLDSA(t *testing.T) {
+	t.Parallel()
+	algos := map[keypair.PQCAlgorithm]string{
+		keypair.MLDSA44: ssh.KeyAlgoMLDSA44,
+		keypair.MLDSA65: ssh.KeyAlgoMLDSA65,
+		keypair.MLDSA87: ssh.KeyAlgoMLDSA87,
+	}
+
+	for alg, keyType := range algos {
+		t.Run(alg.String(), func(t *testing.T) {
+			t.Parallel()
+			pub, priv, err := keypair.GeneratePQCKeyPair(alg)
+			require.NoError(t, err)
+
+			pubLine, privPem, err := sshkey.EncodeToOpenSSH(pub, priv, sshkey.Opts{Comment: "me@host"})
+			require.NoError(t, err)
+			assert.Contains(t, string(privPem), "BEGIN PRIVATE KEY")
+
+			parsedPub, comment, _, _, err := ssh.ParseAuthorizedKey(pubLine)
+			require.NoError(t, err)
+			assert.Equal(t, keyType, parsedPub.Type())
+			assert.Equal(t, "me@host", comment)
+
+			signer, err := ssh.ParsePrivateKey(privPem)
+			require.NoError(t, err)
+			assert.Equal(t, parsedPub.Marshal(), signer.PublicKey().Marshal())
+
+			data := []byte("authenticate me")
+			sig, err := signer.Sign(rand.Reader, data)
+			require.NoError(t, err)
+			assert.NoError(t, parsedPub.Verify(data, sig))
+
+			fingerprint, err := sshkey.Fingerprint(pub)
+			require.NoError(t, err)
+			assert.Equal(t, ssh.FingerprintSHA256(parsedPub), fingerprint)
+		})
+	}
+
+	t.Run("passphrase unsupported", func(t *testing.T) {
+		t.Parallel()
+		pub, priv, err := keypair.GeneratePQCKeyPair(keypair.MLDSA65)
+		require.NoError(t, err)
+
+		_, _, err = sshkey.EncodeToOpenSSH(pub, priv, sshkey.Opts{Passphrase: "s3cret"})
+		assert.ErrorIs(t, err, sshkey.ErrPassphraseUnsupported)
+	})
 }
