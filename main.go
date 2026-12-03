@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto"
 	"errors"
 	"fmt"
 	"keypair/csr"
@@ -32,7 +33,9 @@ const (
 
 type config struct {
 	KeyType            KeyType
+	Family             keypair.Family
 	Curve              keypair.Curve
+	PQCAlg             keypair.PQCAlgorithm
 	PublicKeyFilename  string
 	PrivateKeyFilename string
 
@@ -52,13 +55,16 @@ type config struct {
 func main() {
 	accessible, _ := strconv.ParseBool(os.Getenv("ACCESSIBLE"))
 	confirm := false
-	cfg := &config{defaultSSHComment: sshkey.DefaultComment()}
+	cfg := &config{
+		PQCAlg:            keypair.MLDSA65,
+		defaultSSHComment: sshkey.DefaultComment(),
+	}
 
 	err := runForm(accessible,
 		step(huh.NewGroup(
 			huh.NewNote().
 				Title("Generate a Keypair").
-				Description("Would you like to generate a new keypair\n\nWe only support EC keypairs"),
+				Description("Would you like to generate a new keypair\n\nSupports post-quantum (ML-DSA) and elliptic curve keypairs"),
 
 			huh.NewSelect[KeyType]().
 				Title("Key type").
@@ -69,12 +75,32 @@ func main() {
 				).
 				Value(&cfg.KeyType),
 
+			huh.NewSelect[keypair.Family]().
+				Title("Algorithm family").
+				Description("Post-quantum or classic elliptic curve cryptography").
+				Options(huh.NewOptions(keypair.PQC, keypair.ECC)...).
+				Value(&cfg.Family),
+		), nil),
+
+		step(huh.NewGroup(
 			huh.NewSelect[keypair.Curve]().
 				Options(huh.NewOptions(keypair.ED25519, keypair.P256, keypair.P384, keypair.P521)...).
 				Title("Curve").
 				Description("What curve would you like to use").
 				Value(&cfg.Curve),
-		), nil),
+		), func() bool { return cfg.isPQC() }),
+
+		step(huh.NewGroup(
+			huh.NewSelect[keypair.PQCAlgorithm]().
+				Options(
+					huh.NewOption("ML-DSA-44 (NIST level 2)", keypair.MLDSA44),
+					huh.NewOption("ML-DSA-65 (NIST level 3, recommended)", keypair.MLDSA65),
+					huh.NewOption("ML-DSA-87 (NIST level 5)", keypair.MLDSA87),
+				).
+				Title("PQC algorithm").
+				DescriptionFunc(cfg.pqcDescription, &cfg.KeyType).
+				Value(&cfg.PQCAlg),
+		), func() bool { return !cfg.isPQC() }),
 
 		// TLS
 		step(huh.NewGroup(
@@ -156,7 +182,7 @@ func main() {
 				Title("Private key filename").
 				Value(&cfg.PrivateKeyFilename).
 				Description("What is the private key filename").
-				PlaceholderFunc(func() string { return sshkey.DefaultFilename(cfg.Curve) }, &cfg.Curve),
+				PlaceholderFunc(func() string { return sshkey.DefaultFilename(cfg.algorithmName()) }, cfg),
 
 			huh.NewInput().
 				Title("Public key filename").
@@ -169,7 +195,9 @@ func main() {
 				Value(&cfg.Comment).
 				Description("Comment added to the key").
 				Placeholder(cfg.defaultSSHComment),
+		), func() bool { return cfg.KeyType != SSH }),
 
+		step(huh.NewGroup(
 			huh.NewInput().
 				Title("Passphrase").
 				Value(&cfg.Passphrase).
@@ -186,7 +214,7 @@ func main() {
 					}
 					return nil
 				}),
-		), func() bool { return cfg.KeyType != SSH }),
+		), func() bool { return cfg.KeyType != SSH || cfg.isPQC() }),
 
 		step(huh.NewGroup(
 			huh.NewConfirm().
@@ -282,8 +310,46 @@ func (c *config) curve() keypair.Curve {
 	return c.Curve
 }
 
+func (c *config) family() keypair.Family {
+	if c.Family == "" {
+		return keypair.ECC
+	}
+
+	return c.Family
+}
+
+func (c *config) isPQC() bool {
+	return c.family() == keypair.PQC
+}
+
+func (c *config) pqcAlg() keypair.PQCAlgorithm {
+	if c.PQCAlg == "" {
+		return keypair.MLDSA65
+	}
+
+	return c.PQCAlg
+}
+
+// algorithmName is the chosen curve or PQC algorithm.
+func (c *config) algorithmName() string {
+	if c.isPQC() {
+		return c.pqcAlg().String()
+	}
+
+	return c.curve().String()
+}
+
+func (c *config) pqcDescription() string {
+	if c.KeyType == SSH {
+		return "ML-DSA SSH keys (draft-sfluhrer-ssh-mldsa) are stored as unencrypted PKCS#8.\n" +
+			"They work with Go (x/crypto/ssh) clients and servers, not with OpenSSH."
+	}
+
+	return "ML-DSA (FIPS 204) signature algorithm"
+}
+
 func (c *config) sshPrivateKeyFilename() string {
-	return defaultIfEmpty(c.PrivateKeyFilename, sshkey.DefaultFilename(c.curve()))
+	return defaultIfEmpty(c.PrivateKeyFilename, sshkey.DefaultFilename(c.algorithmName()))
 }
 
 func (c *config) privateKeyFilename() string {
@@ -306,7 +372,13 @@ func (c *config) applyDefaults() {
 	if c.KeyType == "" {
 		c.KeyType = TLS
 	}
+	c.Family = c.family()
 	c.Curve = c.curve()
+	c.PQCAlg = c.pqcAlg()
+	if c.isPQC() {
+		// passphrases are only supported for ECC SSH keys
+		c.Passphrase = ""
+	}
 	c.PrivateKeyFilename = c.privateKeyFilename()
 	c.PublicKeyFilename = c.publicKeyFilename()
 	c.CSRFilename = defaultIfEmpty(c.CSRFilename, defaultCSRFilename)
@@ -315,12 +387,13 @@ func (c *config) applyDefaults() {
 
 func (c *config) confirmDescription() string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Generating %s keypair using:\nCurve: %s\nPrivate key: %s\nPublic key: %s",
-		defaultIfEmpty(string(c.KeyType), string(TLS)), c.curve(), c.privateKeyFilename(), c.publicKeyFilename())
+	fmt.Fprintf(&sb, "Generating %s keypair using:\nFamily: %s\nAlgorithm: %s\nPrivate key: %s\nPublic key: %s",
+		defaultIfEmpty(string(c.KeyType), string(TLS)), c.family(), c.algorithmName(),
+		c.privateKeyFilename(), c.publicKeyFilename())
 
 	if c.KeyType == SSH {
 		fmt.Fprintf(&sb, "\nComment: %s\nPassphrase protected: %t",
-			defaultIfEmpty(c.Comment, c.defaultSSHComment), c.Passphrase != "")
+			defaultIfEmpty(c.Comment, c.defaultSSHComment), c.Passphrase != "" && !c.isPQC())
 	} else if c.WithCSR {
 		fmt.Fprintf(&sb, "\nCSR: %s", defaultIfEmpty(c.CSRFilename, defaultCSRFilename))
 	}
@@ -328,8 +401,16 @@ func (c *config) confirmDescription() string {
 	return sb.String()
 }
 
+func generateKeyPair(cfg *config) (crypto.PublicKey, crypto.PrivateKey, error) {
+	if cfg.isPQC() {
+		return keypair.GeneratePQCKeyPair(cfg.PQCAlg)
+	}
+
+	return keypair.GenerateECKeyPair(keypair.ECOpts{Curve: cfg.Curve})
+}
+
 func generateTLS(cfg *config) error {
-	publicKey, privateKey, err := keypair.GenerateECKeyPair(keypair.ECOpts{Curve: cfg.Curve})
+	publicKey, privateKey, err := generateKeyPair(cfg)
 	if err != nil {
 		return err
 	}
@@ -350,7 +431,11 @@ func generateTLS(cfg *config) error {
 	}
 
 	if cfg.WithCSR {
-		cfg.CSRArgs.Curve = cfg.Curve
+		if cfg.isPQC() {
+			cfg.CSRArgs.PQC = cfg.PQCAlg
+		} else {
+			cfg.CSRArgs.Curve = cfg.Curve
+		}
 		cfg.CSRArgs.PrivateKey = privateKey
 		rawCSR, err := csr.GenerateCSR(cfg.CSRArgs)
 		if err != nil {
@@ -367,7 +452,7 @@ func generateTLS(cfg *config) error {
 }
 
 func generateSSH(cfg *config) error {
-	publicKey, privateKey, err := keypair.GenerateECKeyPair(keypair.ECOpts{Curve: cfg.Curve})
+	publicKey, privateKey, err := generateKeyPair(cfg)
 	if err != nil {
 		return err
 	}
@@ -401,14 +486,17 @@ func summary(cfg *config) {
 		return lipgloss.NewStyle().Foreground(lipgloss.Color("212")).Render(s)
 	}
 
-	fmt.Fprintf(&sb, "Type: %s\nCurve: %s\n\nsaved to disk:\n  private_key: %s\n  public_key: %s\n",
-		keyword(string(cfg.KeyType)), keyword(cfg.Curve.String()),
+	fmt.Fprintf(&sb, "Type: %s\nFamily: %s\nAlgorithm: %s\n\nsaved to disk:\n  private_key: %s\n  public_key: %s\n",
+		keyword(string(cfg.KeyType)), keyword(cfg.Family.String()), keyword(cfg.algorithmName()),
 		keyword(cfg.PrivateKeyFilename), keyword(cfg.PublicKeyFilename))
 
 	switch cfg.KeyType {
 	case SSH:
 		fmt.Fprintf(&sb, "\nComment: %s\nPassphrase: %t\nFingerprint:\n  %s\n",
 			keyword(cfg.Comment), cfg.Passphrase != "", keyword(cfg.Fingerprint))
+		if cfg.isPQC() {
+			sb.WriteString("\nNote: PKCS#8 private key, usable with\nGo x/crypto/ssh, not with OpenSSH.\n")
+		}
 	default:
 		fmt.Fprintf(&sb, "\nWith CSR: %t\n", cfg.WithCSR)
 		if cfg.WithCSR {

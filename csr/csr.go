@@ -13,6 +13,7 @@ import (
 type CSRArgs struct {
 	PrivateKey   crypto.PrivateKey
 	Curve        keypair.Curve
+	PQC          keypair.PQCAlgorithm
 	CN           string
 	SAN          []string
 	Email        string
@@ -33,7 +34,7 @@ func GenerateCSR(opts CSRArgs) (*x509.CertificateRequest, error) {
 		OrganizationalUnit: []string{opts.OU},
 	}
 
-	sigAlg, err := curveToAlg(opts.Curve)
+	sigAlg, err := signatureAlgorithm(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -58,6 +59,23 @@ func EncodeToPEM(csr *x509.CertificateRequest) []byte {
 		Type:  "CERTIFICATE REQUEST",
 		Bytes: csr.Raw,
 	})
+}
+
+func signatureAlgorithm(opts CSRArgs) (x509.SignatureAlgorithm, error) {
+	if opts.PQC == "" {
+		return curveToAlg(opts.Curve)
+	}
+
+	switch opts.PQC {
+	case keypair.MLDSA44:
+		return x509.MLDSA44, nil
+	case keypair.MLDSA65:
+		return x509.MLDSA65, nil
+	case keypair.MLDSA87:
+		return x509.MLDSA87, nil
+	default:
+		return -1, fmt.Errorf("unknown PQC algorithm: %s", opts.PQC)
+	}
 }
 
 func curveToAlg(curve keypair.Curve) (x509.SignatureAlgorithm, error) {

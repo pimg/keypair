@@ -4,13 +4,20 @@ package sshkey
 import (
 	"bytes"
 	"crypto"
+	"crypto/mldsa"
+	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"keypair/keypair"
 	"os"
 	"os/user"
 
 	"golang.org/x/crypto/ssh"
 )
+
+// ErrPassphraseUnsupported is returned when a passphrase is requested for a
+// key that can only be stored unencrypted, such as an ML-DSA key.
+var ErrPassphraseUnsupported = errors.New("passphrase protection is not supported for ML-DSA SSH keys")
 
 type Opts struct {
 	Comment    string
@@ -19,6 +26,10 @@ type Opts struct {
 
 // EncodeToOpenSSH returns the public key as an authorized_keys line and the
 // private key as an OpenSSH PEM block, encrypted when a passphrase is set.
+//
+// ML-DSA private keys have no OpenSSH private key encoding (golang.org/x/crypto/ssh
+// can neither write nor read one), so they are written as an unencrypted PKCS#8
+// PEM block, which ssh.ParsePrivateKey accepts.
 func EncodeToOpenSSH(publicKey crypto.PublicKey, privateKey crypto.PrivateKey, opts Opts) (pubLine []byte, privPem []byte, err error) {
 	sshPub, err := ssh.NewPublicKey(publicKey)
 	if err != nil {
@@ -31,6 +42,19 @@ func EncodeToOpenSSH(publicKey crypto.PublicKey, privateKey crypto.PrivateKey, o
 		pubLine = append(pubLine, opts.Comment...)
 	}
 	pubLine = append(pubLine, '\n')
+
+	if mldsaKey, ok := privateKey.(*mldsa.PrivateKey); ok {
+		if opts.Passphrase != "" {
+			return nil, nil, ErrPassphraseUnsupported
+		}
+
+		der, err := x509.MarshalPKCS8PrivateKey(mldsaKey)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		return pubLine, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
+	}
 
 	var block *pem.Block
 	if opts.Passphrase != "" {
@@ -55,13 +79,21 @@ func Fingerprint(publicKey crypto.PublicKey) (string, error) {
 	return ssh.FingerprintSHA256(sshPub), nil
 }
 
-// DefaultFilename returns the conventional OpenSSH private key filename for the curve.
-func DefaultFilename(c keypair.Curve) string {
-	if c == keypair.ED25519 {
+// DefaultFilename returns the conventional private key filename for the
+// algorithm: a curve name or a PQC algorithm name.
+func DefaultFilename(algorithm string) string {
+	switch algorithm {
+	case keypair.ED25519.String():
 		return "id_ed25519"
+	case keypair.MLDSA44.String():
+		return "id_mldsa44"
+	case keypair.MLDSA65.String():
+		return "id_mldsa65"
+	case keypair.MLDSA87.String():
+		return "id_mldsa87"
+	default:
+		return "id_ecdsa"
 	}
-
-	return "id_ecdsa"
 }
 
 // DefaultComment returns user@hostname, like ssh-keygen does.

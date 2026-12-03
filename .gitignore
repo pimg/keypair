@@ -2,3 +2,9 @@
 *.pem
 *.key
 keygen
+id_ed25519
+id_ed25519.pub
+id_mldsa87
+id_mldsa87.pub
+pqc.pub
+
